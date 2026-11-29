@@ -4,40 +4,31 @@
     <OutputType>Library</OutputType>
     <AssemblyName>COM3D2.ShaderServant</AssemblyName>
     <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <!-- COM3D2 2.5 game install the built plugin is deployed to. -->
+    <GameDir>E:\COM3D2Test 2.5\COM3D2_5</GameDir>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="BepInEx.Analyzers" Version="1.0.8" PrivateAssets="all" />
     <PackageReference Include="BepInEx.Core" Version="5.4.21" />
     <PackageReference Include="COM3D2.GameLibs" Version="3.41.0-r.0" />
     <PackageReference Include="System.Data.DataSetExtensions" Version="4.5.0" />
+    <!-- Matches the game's Unity version (2022.3.62). -->
+    <PackageReference Include="UnityEngine.Modules" Version="2022.3.62" IncludeAssets="compile" PrivateAssets="all" />
   </ItemGroup>
   <ItemGroup>
-    <Analyzer Include="..\packages\BepInEx.Analyzers.1.0.8\analyzers\dotnet\cs\BepInEx.Analyzers.CodeFixes.dll" />
-    <Analyzer Include="..\packages\BepInEx.Analyzers.1.0.8\analyzers\dotnet\cs\BepInEx.Analyzers.dll" />
-  </ItemGroup>
-  <ItemGroup>
+    <!-- Not published on NuGet; built from the sibling COM3D2.Serialization repository. -->
     <Reference Include="CM3D2.Serialization">
       <HintPath>..\..\COM3D2.Serialization\CM3D2.Serialization\bin\Debug\net35\CM3D2.Serialization.dll</HintPath>
     </Reference>
-    <Reference Include="UnityEngine">
-      <HintPath>Z:\COM3D2Test 2.5\COM3D2_5\COM3D2x64_Data\Managed\UnityEngine.dll</HintPath>
-    </Reference>
-    <Reference Include="UnityEngine.AssetBundleModule">
-      <HintPath>Z:\COM3D2Test 2.5\COM3D2_5\COM3D2x64_Data\Managed\UnityEngine.AssetBundleModule.dll</HintPath>
-    </Reference>
-    <Reference Include="UnityEngine.CoreModule">
-      <HintPath>Z:\COM3D2Test 2.5\COM3D2_5\COM3D2x64_Data\Managed\UnityEngine.CoreModule.dll</HintPath>
-    </Reference>
-    <Reference Include="UnityEngine.ImageConversionModule">
-      <HintPath>Z:\COM3D2Test 2.5\COM3D2_5\COM3D2x64_Data\Managed\UnityEngine.ImageConversionModule.dll</HintPath>
-    </Reference>
   </ItemGroup>
   <PropertyGroup>
-    <PostBuildEvent>del "F:\COM3D2Test\BepinEx\plugins\$(TargetFileName)"
-copy "$(TargetPath)" "F:\COM3D2Test\BepinEx\plugins"</PostBuildEvent>
     <AssemblyTitle>%24ShaderServant%24</AssemblyTitle>
     <Product>%24ShaderServant%24</Product>
     <Copyright>Copyright ©  2021</Copyright>
     <AssemblyVersion>1.0.0.0</AssemblyVersion>
     <FileVersion>1.0.0.0</FileVersion>
   </PropertyGroup>
+  <Target Name="DeployToGame" AfterTargets="Build" Condition="Exists('$(GameDir)\BepinEx\plugins')">
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(GameDir)\BepinEx\plugins" />
+  </Target>
 </Project>

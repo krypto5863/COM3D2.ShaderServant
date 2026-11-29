@@ -1,5 +1,6 @@
 ﻿using System;
 using UnityEngine;
+using Object = UnityEngine.Object;
 
 namespace ShaderServant
 {
@@ -8,12 +9,34 @@ namespace ShaderServant
 	{
 		public static Cubemap ByTexture2D(Texture2D tempTex)
 		{
-			return Math.Abs((float)tempTex.width / tempTex.height - 2) < 0.05 ? ByLatLongTexture2D(tempTex) : ByCubeTexture2D(tempTex);
+			var ratio = (float)tempTex.width / tempTex.height;
+			if (Math.Abs(ratio - 2) < 0.05)
+			{
+				return ByLatLongTexture2D(tempTex);
+			}
+
+			return Math.Abs(ratio - 1) < 0.05 ? BySphereTexture2D(tempTex) : ByCubeTexture2D(tempTex);
 		}
 
-		public static Cubemap ByCubeTexture2D(Texture2D tempTex)
+		public static Cubemap ByCubeTexture2D(Texture2D sourceTex)
 		{
-			tempTex = FlipPixels(tempTex, false, true);
+			//Work on a flipped copy so the source texture is never mutated (it may be shared or re-used by the game).
+			var tempTex = FlipPixels(sourceTex, false, true);
+			try
+			{
+				return ByFlippedCubeTexture2D(tempTex);
+			}
+			finally
+			{
+				if (tempTex != sourceTex)
+				{
+					Object.Destroy(tempTex);
+				}
+			}
+		}
+
+		private static Cubemap ByFlippedCubeTexture2D(Texture2D tempTex)
+		{
 			if (Math.Round((float)tempTex.width / tempTex.height) == 6)
 			{
 				var everyW = (int)(tempTex.width / 6f);
@@ -76,75 +99,67 @@ namespace ShaderServant
 			return null;
 		}
 
-		// from https://assetstore.unity.com/packages/tools/utilities/panorama-to-cubemap-13616
-		public static Cubemap ByLatLongTexture2D(Texture2D tempTex)
+		//Shared by the lat-long and sphere projections: for each face, the view directions at its four corners.
+		private static readonly Vector3[][] FaceDirections =
 		{
-			var everyW = (int)(tempTex.width / 4f);
-			var everyH = (int)(tempTex.height / 3f);
-			var cubeMapSize = Mathf.Min(everyW, everyH);
+			new[] { new Vector3(-1f, 1f, -1f), new Vector3(1f, 1f, -1f), new Vector3(-1f, -1f, -1f), new Vector3(1f, -1f, -1f) },
+			new[] { new Vector3(1f, 1f, 1f), new Vector3(-1f, 1f, 1f), new Vector3(1f, -1f, 1f), new Vector3(-1f, -1f, 1f) },
+			new[] { new Vector3(1f, 1f, -1f), new Vector3(1f, 1f, 1f), new Vector3(1f, -1f, -1f), new Vector3(1f, -1f, 1f) },
+			new[] { new Vector3(-1f, 1f, 1f), new Vector3(-1f, 1f, -1f), new Vector3(-1f, -1f, 1f), new Vector3(-1f, -1f, -1f) },
+			new[] { new Vector3(-1f, 1f, -1f), new Vector3(-1f, 1f, 1f), new Vector3(1f, 1f, -1f), new Vector3(1f, 1f, 1f) },
+			new[] { new Vector3(1f, -1f, -1f), new Vector3(1f, -1f, 1f), new Vector3(-1f, -1f, -1f), new Vector3(-1f, -1f, 1f) },
+		};
+
+		//The cubemap face that each FaceDirections entry fills.
+		private static readonly CubemapFace[] ProjectedFaces =
+		{
+			CubemapFace.NegativeX, CubemapFace.PositiveX, CubemapFace.PositiveZ,
+			CubemapFace.NegativeZ, CubemapFace.PositiveY, CubemapFace.NegativeY
+		};
+
+		private delegate Color Projection(Color[] srcPixels, int srcWidth, int srcHeight, Vector3 direction);
+
+		// from https://assetstore.unity.com/packages/tools/utilities/panorama-to-cubemap-13616
+		public static Cubemap ByLatLongTexture2D(Texture2D sourceTex)
+		{
+			var cubeMapSize = Mathf.Min((int)(sourceTex.width / 4f), (int)(sourceTex.height / 3f));
+			return ByProjection(sourceTex, cubeMapSize, CalcProjectionLatLong);
+		}
+
+		//A square sphere-map (mirror ball) image.
+		public static Cubemap BySphereTexture2D(Texture2D sourceTex)
+		{
+			return ByProjection(sourceTex, sourceTex.width / 2, CalcProjectionSphere);
+		}
+
+		private static Cubemap ByProjection(Texture2D sourceTex, int cubeMapSize, Projection projection)
+		{
+			if (cubeMapSize < 1)
+			{
+				ShaderServant.PluginLogger.LogWarning($"Cannot be converted to Cubemap, too small: {sourceTex} ({sourceTex.width}x{sourceTex.height})");
+				return null;
+			}
+
+			//Read the source once; per-pixel GetPixel calls are far slower.
+			var srcPixels = sourceTex.GetPixels();
 			var cubemap = new Cubemap(cubeMapSize, TextureFormat.RGBA32, false);
-			cubemap.SetPixels(CreateCubemapTexture(tempTex, cubeMapSize, 0).GetPixels(), CubemapFace.NegativeX);
-			cubemap.SetPixels(CreateCubemapTexture(tempTex, cubeMapSize, 1).GetPixels(), CubemapFace.PositiveX);
-			cubemap.SetPixels(CreateCubemapTexture(tempTex, cubeMapSize, 2).GetPixels(), CubemapFace.PositiveZ);
-			cubemap.SetPixels(CreateCubemapTexture(tempTex, cubeMapSize, 3).GetPixels(), CubemapFace.NegativeZ);
-			cubemap.SetPixels(CreateCubemapTexture(tempTex, cubeMapSize, 4).GetPixels(), CubemapFace.PositiveY);
-			cubemap.SetPixels(CreateCubemapTexture(tempTex, cubeMapSize, 5).GetPixels(), CubemapFace.NegativeY);
+			for (var faceIndex = 0; faceIndex < ProjectedFaces.Length; faceIndex++)
+			{
+				var facePixels = CreateFacePixels(srcPixels, sourceTex.width, sourceTex.height, cubeMapSize, faceIndex, projection);
+				cubemap.SetPixels(facePixels, ProjectedFaces[faceIndex]);
+			}
 			cubemap.Apply();
 			return cubemap;
 		}
 
-		private static Texture2D CreateCubemapTexture(Texture2D m_srcTexture, int texSize, int faceIndex)
+		private static Color[] CreateFacePixels(Color[] srcPixels, int srcWidth, int srcHeight, int texSize, int faceIndex, Projection projection)
 		{
-			var tex = new Texture2D(texSize, texSize, TextureFormat.RGB24, false);
-
-			var vDirA = new Vector3[4];
-			if (faceIndex == 0)
-			{
-				vDirA[0] = new Vector3(-1.0f, 1.0f, -1.0f);
-				vDirA[1] = new Vector3(1.0f, 1.0f, -1.0f);
-				vDirA[2] = new Vector3(-1.0f, -1.0f, -1.0f);
-				vDirA[3] = new Vector3(1.0f, -1.0f, -1.0f);
-			}
-			if (faceIndex == 1)
-			{
-				vDirA[0] = new Vector3(1.0f, 1.0f, 1.0f);
-				vDirA[1] = new Vector3(-1.0f, 1.0f, 1.0f);
-				vDirA[2] = new Vector3(1.0f, -1.0f, 1.0f);
-				vDirA[3] = new Vector3(-1.0f, -1.0f, 1.0f);
-			}
-			if (faceIndex == 2)
-			{
-				vDirA[0] = new Vector3(1.0f, 1.0f, -1.0f);
-				vDirA[1] = new Vector3(1.0f, 1.0f, 1.0f);
-				vDirA[2] = new Vector3(1.0f, -1.0f, -1.0f);
-				vDirA[3] = new Vector3(1.0f, -1.0f, 1.0f);
-			}
-			if (faceIndex == 3)
-			{
-				vDirA[0] = new Vector3(-1.0f, 1.0f, 1.0f);
-				vDirA[1] = new Vector3(-1.0f, 1.0f, -1.0f);
-				vDirA[2] = new Vector3(-1.0f, -1.0f, 1.0f);
-				vDirA[3] = new Vector3(-1.0f, -1.0f, -1.0f);
-			}
-			if (faceIndex == 4)
-			{
-				vDirA[0] = new Vector3(-1.0f, 1.0f, -1.0f);
-				vDirA[1] = new Vector3(-1.0f, 1.0f, 1.0f);
-				vDirA[2] = new Vector3(1.0f, 1.0f, -1.0f);
-				vDirA[3] = new Vector3(1.0f, 1.0f, 1.0f);
-			}
-			if (faceIndex == 5)
-			{
-				vDirA[0] = new Vector3(1.0f, -1.0f, -1.0f);
-				vDirA[1] = new Vector3(1.0f, -1.0f, 1.0f);
-				vDirA[2] = new Vector3(-1.0f, -1.0f, -1.0f);
-				vDirA[3] = new Vector3(-1.0f, -1.0f, 1.0f);
-			}
+			var vDirA = FaceDirections[faceIndex];
 			var rotDX1 = (vDirA[1] - vDirA[0]) / texSize;
 			var rotDX2 = (vDirA[3] - vDirA[2]) / texSize;
 			var dy = 1.0f / texSize;
 			var fy = 0.0f;
-			var cols = new Color[texSize];
+			var facePixels = new Color[texSize * texSize];
 			for (var y = 0; y < texSize; y++)
 			{
 				var xv1 = vDirA[0];
@@ -153,19 +168,16 @@ namespace ShaderServant
 				{
 					var v = (xv2 - xv1) * fy + xv1;
 					v.Normalize();
-					cols[x] = CalcProjectionSpherical(m_srcTexture, v);
+					facePixels[y * texSize + x] = projection(srcPixels, srcWidth, srcHeight, v);
 					xv1 += rotDX1;
 					xv2 += rotDX2;
 				}
-				tex.SetPixels(0, y, texSize, 1, cols);
 				fy += dy;
 			}
-			tex.wrapMode = TextureWrapMode.Clamp;
-			tex.Apply();
-			return tex;
+			return facePixels;
 		}
 
-		private static Color CalcProjectionSpherical(Texture2D m_srcTexture, Vector3 vDir)
+		private static Color CalcProjectionLatLong(Color[] srcPixels, int srcWidth, int srcHeight, Vector3 vDir)
 		{
 			var theta = Mathf.Atan2(vDir.z, vDir.x);  // -π ～ +π (vertical rotation)
 			var phi = Mathf.Acos(vDir.y);             //  0  ～ +π (horizontal rotation)
@@ -173,30 +185,27 @@ namespace ShaderServant
 			while (theta < -Mathf.PI) theta += Mathf.PI + Mathf.PI;
 			while (theta > Mathf.PI) theta -= Mathf.PI + Mathf.PI;
 
-			var dx = theta / Mathf.PI;        // -1.0 ～ +1.0.
-			var dy = phi / Mathf.PI;          //  0.0 ～ +1.0.
+			var dx = theta / Mathf.PI * 0.5f + 0.5f;  // 0.0 ～ +1.0
+			var dy = phi / Mathf.PI;                  // 0.0 ～ +1.0
 
-			dx = dx * 0.5f + 0.5f;
-			var px = (int)(dx * m_srcTexture.width);
-			if (px < 0)
-			{
-				px = 0;
-			}
-			if (px >= m_srcTexture.width)
-			{
-				px = m_srcTexture.width - 1;
-			}
-			var py = (int)(dy * m_srcTexture.height);
-			if (py < 0)
-			{
-				py = 0;
-			}
-			if (py >= m_srcTexture.height)
-			{
-				py = m_srcTexture.height - 1;
-			}
-			var col = m_srcTexture.GetPixel(px, m_srcTexture.height - py - 1);
-			return col;
+			var px = Mathf.Clamp((int)(dx * srcWidth), 0, srcWidth - 1);
+			var py = Mathf.Clamp((int)(dy * srcHeight), 0, srcHeight - 1);
+			//GetPixels rows run bottom to top, while phi runs from the top.
+			return srcPixels[(srcHeight - py - 1) * srcWidth + px];
+		}
+
+		private static Color CalcProjectionSphere(Color[] srcPixels, int srcWidth, int srcHeight, Vector3 vDir)
+		{
+			var sx = vDir.z;
+			var sy = vDir.y;
+			var sz = vDir.x;
+			var m = 2.0f * Mathf.Sqrt(sx * sx + sy * sy + (sz + 1.0f) * (sz + 1.0f));
+			var u = m > 0.001f ? sx / m + 0.5f : 0.5f;
+			var v = m > 0.001f ? sy / m + 0.5f : 0.5f;
+
+			var px = Mathf.Clamp((int)(u * srcWidth), 0, srcWidth - 1);
+			var py = Mathf.Clamp((int)(v * srcHeight), 0, srcHeight - 1);
+			return srcPixels[py * srcWidth + px];
 		}
 
 		private static Texture2D FlipPixels(Texture2D texture, bool flipX, bool flipY)
@@ -205,32 +214,29 @@ namespace ShaderServant
 			{
 				return texture;
 			}
-			if (flipX)
+
+			var width = texture.width;
+			var height = texture.height;
+			var source = texture.GetPixels();
+			var flipped = new Color[source.Length];
+
+			for (var y = 0; y < height; y++)
 			{
-				for (var i = 0; i < texture.width / 2; i++)
+				var sourceY = flipY ? height - 1 - y : y;
+				for (var x = 0; x < width; x++)
 				{
-					for (var j = 0; j < texture.height; j++)
-					{
-						var tempC = texture.GetPixel(i, j);
-						texture.SetPixel(i, j, texture.GetPixel(texture.width - 1 - i, j));
-						texture.SetPixel(texture.width - 1 - i, j, tempC);
-					}
+					var sourceX = flipX ? width - 1 - x : x;
+					flipped[y * width + x] = source[sourceY * width + sourceX];
 				}
 			}
-			if (flipY)
+
+			var result = new Texture2D(width, height, TextureFormat.RGBA32, false)
 			{
-				for (var i = 0; i < texture.width; i++)
-				{
-					for (var j = 0; j < texture.height / 2; j++)
-					{
-						var tempC = texture.GetPixel(i, j);
-						texture.SetPixel(i, j, texture.GetPixel(i, texture.height - 1 - j));
-						texture.SetPixel(i, texture.height - 1 - j, tempC);
-					}
-				}
-			}
-			texture.Apply();
-			return texture;
+				name = texture.name
+			};
+			result.SetPixels(flipped);
+			result.Apply();
+			return result;
 		}
 	}
 }

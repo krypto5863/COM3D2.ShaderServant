@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Linq;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -6,97 +7,82 @@ namespace ShaderServant
 {
 	internal class MeshUpdater : MonoBehaviour
 	{
-		public bool NeedsToRecalculate { get; private set; } = true;
-		private SkinnedMeshRenderer _renderer;
-		private bool _needsReflection;
-
-		public static MeshUpdater GetOrAddComponent(SkinnedMeshRenderer renderer)
+		public static MeshUpdater GetAndResetOrAddComponent(SkinnedMeshRenderer renderer)
 		{
 			var updater = renderer.GetComponent<MeshUpdater>();
 
-			if (updater != null)
+			if (updater == null)
 			{
-				updater.NeedsToRecalculate = true;
-				updater.Awake();
-				return updater;
+				return renderer.gameObject.AddComponent<MeshUpdater>();
 			}
 
-#if DEBUG
-			ShaderServant.PluginLogger.LogInfo($"Adding component to {renderer.name}.");
-#endif
-
-			updater = renderer.gameObject.AddComponent<MeshUpdater>();
-			updater._renderer = renderer;
+			updater.Reset();
 			return updater;
 		}
 
-		public void Awake()
+		private bool InitialConfigurationCompleted { get; set; }
+		private SkinnedMeshRenderer _renderer;
+
+		private void Awake()
 		{
-			ShaderServant.Queue.Enqueue(this);
+			Reset();
 		}
 
-		public void LateUpdate()
+		private void Reset()
 		{
-			if (NeedsToRecalculate == false)
+			_renderer = gameObject.GetComponent<SkinnedMeshRenderer>();
+			InitialConfigurationCompleted = false;
+		}
+
+		private void LateUpdate()
+		{
+			if (InitialConfigurationCompleted == false)
+				PostUpdateMesh();
+		}
+
+		private void PostUpdateMesh()
+		{
+			InitialConfigurationCompleted = true;
+
+			if (_renderer == null)
 			{
 				return;
 			}
 
-			PostUpdateMesh();
+			RecalculateTangentsIfMissing(_renderer.sharedMesh);
+
+			if (DoesAnyShaderUseReflections())
+			{
+				_renderer.reflectionProbeUsage = ReflectionProbeUsage.Simple;
+				ReflectionProbeStarterTriggerStopper.Wake_Static();
+			}
+			else
+			{
+				_renderer.reflectionProbeUsage = ReflectionProbeUsage.Off;
+			}
 		}
 
-		/*
-		public void OnWillRenderObject()
+		//Models that ship their own tangents (or that Kiss already calculated them for) must keep them untouched.
+		private void RecalculateTangentsIfMissing(Mesh mesh)
 		{
-			if (_needsReflection == false)
+			if (mesh == null || mesh.HasVertexAttribute(VertexAttribute.Tangent))
 			{
 				return;
 			}
 
-			ReflectionProbeController.DoRenderNextUpdate();
-		}
-		*/
-
-		public void PostUpdateMesh()
-		{
 #if DEBUG
 			ShaderServant.PluginLogger.LogInfo($"Recalcing tangents on {gameObject.name}!");
 #endif
+			mesh.RecalculateTangents();
+		}
 
-			NeedsToRecalculate = false;
-			_renderer.sharedMesh.RecalculateTangents();
-
-			foreach (var material in _renderer.sharedMaterials)
-			{
-				var shaderName = material.shader.name;
-#if DEBUG
-				ShaderServant.PluginLogger.LogInfo($"Processing: {shaderName}");
-#endif
-
-				if (shaderName.IndexOf("Reflection_", StringComparison.OrdinalIgnoreCase) == -1)
-				{
-					continue;
-				}
-
-#if DEBUG
-				ShaderServant.PluginLogger.LogInfo($"{material.name} has called for reflection probes!");
-#endif
-				_needsReflection = true;
-				ReflectionProbeController.Wake_Static();
-
-				//Nothing to blend. There should only be one probe at a time.
-				_renderer.reflectionProbeUsage = ReflectionProbeUsage.Simple;
-
-				//var prober = ReflectionProbeInstancer.GetOrAdd(_renderer.gameObject);
-				//prober.transform.position = _renderer.sharedMesh.bounds.center;
-				//var offset = prober.transform.position - prober.transform.TransformPoint(_renderer.sharedMesh.bounds.center);
-				//prober.transform.position = offset;
-
-				return;
-			}
-
-			_renderer.reflectionProbeUsage = ReflectionProbeUsage.Off;
-			_needsReflection = false;
+		private bool DoesAnyShaderUseReflections()
+		{
+			return _renderer
+				.sharedMaterials
+				.Where(material => material != null && material.shader != null)
+				.Select(material => material.shader.name)
+				.Any(shaderName => shaderName.Contains("Reflection_", StringComparison.OrdinalIgnoreCase));
 		}
 	}
 }
