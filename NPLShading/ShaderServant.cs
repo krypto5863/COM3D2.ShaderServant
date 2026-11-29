@@ -291,30 +291,69 @@ namespace ShaderServant
 		{
 			//PluginLogger.LogInfo($"Was called to work on: {propertyName} {textureType} Gonna see if this is a viable type we handle...");
 
-			if (textureType.Equals("cube"))
+			if (textureType.Equals("cube", StringComparison.OrdinalIgnoreCase) == false)
 			{
-				var text5 = reader.ReadString();
-
-				//Discarding. Currently useless.
-				reader.ReadString();
-
-				//PluginLogger.LogInfo($"Loading texture {text5}");
-				var tempText = ImportCM.CreateTexture(text5 + ".tex");
-				tempText.name = text5;
-
-				var cubeText = CubemapConverter.ByTexture2D(tempText);
-				material.SetTexture(propertyName, cubeText);
-
-				//Discarding, useless currently.
-				reader.ReadSingle();
-				reader.ReadSingle();
-				reader.ReadSingle();
-				reader.ReadSingle();
-
-				return true;
+				return false;
 			}
 
-			return false;
+			//Read the whole record up front so the stream stays aligned even if loading fails.
+			var textureName = reader.ReadString();
+			//Path. Discarding, currently useless.
+			reader.ReadString();
+			//Offset and scale. Discarding, meaningless for cubemaps.
+			reader.ReadSingle();
+			reader.ReadSingle();
+			reader.ReadSingle();
+			reader.ReadSingle();
+
+			var cubemap = GetOrCreateCubemap(textureName);
+			if (cubemap != null)
+			{
+				material.SetTexture(propertyName, cubemap);
+			}
+
+			return true;
+		}
+
+		private static readonly Dictionary<string, Cubemap> CubemapCache = new Dictionary<string, Cubemap>(StringComparer.OrdinalIgnoreCase);
+
+		private static Cubemap GetOrCreateCubemap(string textureName)
+		{
+			//Unity's null check also catches cubemaps destroyed by an asset unload.
+			Cubemap cached;
+			if (CubemapCache.TryGetValue(textureName, out cached) && cached != null)
+			{
+				return cached;
+			}
+
+			Texture2D sourceTexture;
+			try
+			{
+				sourceTexture = ImportCM.CreateTexture(textureName + ".tex");
+			}
+			catch (Exception e)
+			{
+				PluginLogger.LogWarning($"Failed to load cube texture {textureName}: {e.Message}");
+				return null;
+			}
+
+			if (sourceTexture == null)
+			{
+				PluginLogger.LogWarning($"Cube texture {textureName} could not be found.");
+				return null;
+			}
+
+			sourceTexture.name = textureName;
+
+			var cubemap = CubemapConverter.ByTexture2D(sourceTexture);
+			if (cubemap == null)
+			{
+				return null;
+			}
+
+			cubemap.name = textureName;
+			CubemapCache[textureName] = cubemap;
+			return cubemap;
 		}
 
 		public static bool DoFloatStuff(string propertyName, float value, ref TBodySkin bodySkin, ref Material material)
@@ -536,7 +575,11 @@ namespace ShaderServant
 				new CodeMatch(OpCodes.Ldstr, "null"),
 				new CodeMatch(OpCodes.Call),
 				new CodeMatch(OpCodes.Brfalse)
-			);
+			).ThrowIfNotMatch("Couldn't match texture type null if condition!");
+
+			//Resolve the locals from the IL instead of hardcoding indices, which shift between game versions.
+			var textureTypeLocal = GetLocalIndex(codeMatch.Instruction);
+			var propertyNameLocal = FindPreviousReadStringLocal(codeMatch.Instructions(), codeMatch.Pos, textureTypeLocal);
 
 			var newLabel = generator.DefineLabel();
 			codeMatch.Labels.Add(newLabel);
@@ -558,8 +601,8 @@ namespace ShaderServant
 			//Add branch
 			codeMatch = codeMatch
 				.Insert(
-					new CodeInstruction(OpCodes.Ldloc_S, 10),
-					new CodeInstruction(OpCodes.Ldloc_S, 11),
+					new CodeInstruction(OpCodes.Ldloc_S, propertyNameLocal),
+					new CodeInstruction(OpCodes.Ldloc_S, textureTypeLocal),
 					new CodeInstruction(OpCodes.Ldarga_S, 0),
 					new CodeInstruction(OpCodes.Ldloca_S, 3),
 					new CodeInstruction(OpCodes.Call,
@@ -568,6 +611,55 @@ namespace ShaderServant
 					new CodeInstruction(OpCodes.Br, brMatch));
 
 			return codeMatch.InstructionEnumeration();
+		}
+
+		//In ReadMaterial the texture block reads the property name, then the texture type, each via BinaryReader.ReadString into a local.
+		//Walks back from the texture type comparison and returns the local the property name was stored in.
+		private static int FindPreviousReadStringLocal(List<CodeInstruction> instructions, int position, int textureTypeLocal)
+		{
+			var readString = AccessTools.Method(typeof(BinaryReader), nameof(BinaryReader.ReadString));
+			var foundTextureTypeStore = false;
+
+			for (var i = position - 1; i > 0; i--)
+			{
+				if (instructions[i].IsStloc() == false || instructions[i - 1].Calls(readString) == false)
+				{
+					continue;
+				}
+
+				var local = GetLocalIndex(instructions[i]);
+				if (foundTextureTypeStore)
+				{
+					return local;
+				}
+
+				foundTextureTypeStore = local == textureTypeLocal;
+			}
+
+			throw new InvalidOperationException("Couldn't resolve the texture property name local in ReadMaterial!");
+		}
+
+		private static int GetLocalIndex(CodeInstruction instruction)
+		{
+			var opCode = instruction.opcode;
+			if (opCode == OpCodes.Ldloc_0 || opCode == OpCodes.Stloc_0) return 0;
+			if (opCode == OpCodes.Ldloc_1 || opCode == OpCodes.Stloc_1) return 1;
+			if (opCode == OpCodes.Ldloc_2 || opCode == OpCodes.Stloc_2) return 2;
+			if (opCode == OpCodes.Ldloc_3 || opCode == OpCodes.Stloc_3) return 3;
+
+			var local = instruction.operand as System.Reflection.LocalVariableInfo;
+			if (local != null)
+			{
+				return local.LocalIndex;
+			}
+
+			var index = instruction.operand as IConvertible;
+			if (index != null)
+			{
+				return index.ToInt32(null);
+			}
+
+			throw new ArgumentException($"Instruction {instruction} does not reference a local.");
 		}
 
 		[HarmonyPatch(typeof(ImportCM), "ReadMaterial")]

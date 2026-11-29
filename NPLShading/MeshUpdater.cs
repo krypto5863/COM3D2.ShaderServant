@@ -59,12 +59,14 @@ namespace ShaderServant
 
 		public void PostUpdateMesh()
 		{
-#if DEBUG
-			ShaderServant.PluginLogger.LogInfo($"Recalcing tangents on {gameObject.name}!");
-#endif
-
 			NeedsToRecalculate = false;
-			_renderer.sharedMesh.RecalculateTangents();
+
+			if (_renderer == null)
+			{
+				return;
+			}
+
+			RecalculateTangentsIfMissing(_renderer.sharedMesh);
 
 			foreach (var material in _renderer.sharedMaterials)
 			{
@@ -97,6 +99,21 @@ namespace ShaderServant
 
 			_renderer.reflectionProbeUsage = ReflectionProbeUsage.Off;
 			_needsReflection = false;
+		}
+
+		//Models that ship their own tangents must keep them untouched.
+		//Unity 5.6 has no Mesh.HasVertexAttribute; a mesh without tangents returns an empty array.
+		private void RecalculateTangentsIfMissing(Mesh mesh)
+		{
+			if (mesh == null || mesh.tangents.Length == mesh.vertexCount)
+			{
+				return;
+			}
+
+#if DEBUG
+			ShaderServant.PluginLogger.LogInfo($"Recalcing tangents on {gameObject.name}!");
+#endif
+			mesh.RecalculateTangents();
 		}
 	}
 }

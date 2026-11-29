@@ -1,5 +1,6 @@
 ﻿using System;
 using UnityEngine;
+using Object = UnityEngine.Object;
 
 namespace ShaderServant
 {
@@ -11,9 +12,25 @@ namespace ShaderServant
 			return Math.Abs((float)tempTex.width / tempTex.height - 2) < 0.05 ? ByLatLongTexture2D(tempTex) : ByCubeTexture2D(tempTex);
 		}
 
-		public static Cubemap ByCubeTexture2D(Texture2D tempTex)
+		public static Cubemap ByCubeTexture2D(Texture2D sourceTex)
 		{
-			tempTex = FlipPixels(tempTex, false, true);
+			//Work on a flipped copy so the source texture is never mutated (it may be shared or re-used by the game).
+			var tempTex = FlipPixels(sourceTex, false, true);
+			try
+			{
+				return ByFlippedCubeTexture2D(tempTex);
+			}
+			finally
+			{
+				if (tempTex != sourceTex)
+				{
+					Object.Destroy(tempTex);
+				}
+			}
+		}
+
+		private static Cubemap ByFlippedCubeTexture2D(Texture2D tempTex)
+		{
 			if (Math.Round((float)tempTex.width / tempTex.height) == 6)
 			{
 				var everyW = (int)(tempTex.width / 6f);
@@ -83,14 +100,21 @@ namespace ShaderServant
 			var everyH = (int)(tempTex.height / 3f);
 			var cubeMapSize = Mathf.Min(everyW, everyH);
 			var cubemap = new Cubemap(cubeMapSize, TextureFormat.RGBA32, false);
-			cubemap.SetPixels(CreateCubemapTexture(tempTex, cubeMapSize, 0).GetPixels(), CubemapFace.NegativeX);
-			cubemap.SetPixels(CreateCubemapTexture(tempTex, cubeMapSize, 1).GetPixels(), CubemapFace.PositiveX);
-			cubemap.SetPixels(CreateCubemapTexture(tempTex, cubeMapSize, 2).GetPixels(), CubemapFace.PositiveZ);
-			cubemap.SetPixels(CreateCubemapTexture(tempTex, cubeMapSize, 3).GetPixels(), CubemapFace.NegativeZ);
-			cubemap.SetPixels(CreateCubemapTexture(tempTex, cubeMapSize, 4).GetPixels(), CubemapFace.PositiveY);
-			cubemap.SetPixels(CreateCubemapTexture(tempTex, cubeMapSize, 5).GetPixels(), CubemapFace.NegativeY);
+			SetFaceFromLatLong(cubemap, tempTex, cubeMapSize, 0, CubemapFace.NegativeX);
+			SetFaceFromLatLong(cubemap, tempTex, cubeMapSize, 1, CubemapFace.PositiveX);
+			SetFaceFromLatLong(cubemap, tempTex, cubeMapSize, 2, CubemapFace.PositiveZ);
+			SetFaceFromLatLong(cubemap, tempTex, cubeMapSize, 3, CubemapFace.NegativeZ);
+			SetFaceFromLatLong(cubemap, tempTex, cubeMapSize, 4, CubemapFace.PositiveY);
+			SetFaceFromLatLong(cubemap, tempTex, cubeMapSize, 5, CubemapFace.NegativeY);
 			cubemap.Apply();
 			return cubemap;
+		}
+
+		private static void SetFaceFromLatLong(Cubemap cubemap, Texture2D source, int size, int faceIndex, CubemapFace face)
+		{
+			var faceTexture = CreateCubemapTexture(source, size, faceIndex);
+			cubemap.SetPixels(faceTexture.GetPixels(), face);
+			Object.Destroy(faceTexture);
 		}
 
 		private static Texture2D CreateCubemapTexture(Texture2D m_srcTexture, int texSize, int faceIndex)
@@ -151,7 +175,7 @@ namespace ShaderServant
 				var xv2 = vDirA[2];
 				for (var x = 0; x < texSize; x++)
 				{
-					var v = ((xv2 - xv1) * fy) + xv1;
+					var v = (xv2 - xv1) * fy + xv1;
 					v.Normalize();
 					cols[x] = CalcProjectionSpherical(m_srcTexture, v);
 					xv1 += rotDX1;
@@ -205,32 +229,29 @@ namespace ShaderServant
 			{
 				return texture;
 			}
-			if (flipX)
+
+			var width = texture.width;
+			var height = texture.height;
+			var source = texture.GetPixels();
+			var flipped = new Color[source.Length];
+
+			for (var y = 0; y < height; y++)
 			{
-				for (var i = 0; i < texture.width / 2; i++)
+				var sourceY = flipY ? height - 1 - y : y;
+				for (var x = 0; x < width; x++)
 				{
-					for (var j = 0; j < texture.height; j++)
-					{
-						var tempC = texture.GetPixel(i, j);
-						texture.SetPixel(i, j, texture.GetPixel(texture.width - 1 - i, j));
-						texture.SetPixel(texture.width - 1 - i, j, tempC);
-					}
+					var sourceX = flipX ? width - 1 - x : x;
+					flipped[y * width + x] = source[sourceY * width + sourceX];
 				}
 			}
-			if (flipY)
+
+			var result = new Texture2D(width, height, TextureFormat.RGBA32, false)
 			{
-				for (var i = 0; i < texture.width; i++)
-				{
-					for (var j = 0; j < texture.height / 2; j++)
-					{
-						var tempC = texture.GetPixel(i, j);
-						texture.SetPixel(i, j, texture.GetPixel(i, texture.height - 1 - j));
-						texture.SetPixel(i, texture.height - 1 - j, tempC);
-					}
-				}
-			}
-			texture.Apply();
-			return texture;
+				name = texture.name
+			};
+			result.SetPixels(flipped);
+			result.Apply();
+			return result;
 		}
 	}
 }
