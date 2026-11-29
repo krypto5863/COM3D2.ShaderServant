@@ -70,6 +70,11 @@ namespace ShaderServant
 
 			foreach (var material in _renderer.sharedMaterials)
 			{
+				if (material == null || material.shader == null)
+				{
+					continue;
+				}
+
 				var shaderName = material.shader.name;
 #if DEBUG
 				ShaderServant.PluginLogger.LogInfo($"Processing: {shaderName}");

@@ -160,6 +160,16 @@ namespace ShaderServant
 			//Installs the patches in the Main class.
 			var harmony = Harmony.CreateAndPatchAll(typeof(ShaderServant));
 
+			//Backported from the 2.5 branch. Patched on its own so a mismatch can't take the core patches down with it.
+			try
+			{
+				harmony.PatchAll(typeof(ChangeShaderPatch));
+			}
+			catch (Exception e)
+			{
+				PluginLogger.LogWarning($"Couldn't patch TBodySkin.ChangeShader, shaders requested by name won't be resolved: {e.Message}");
+			}
+
 			/*
 			try
 			{
@@ -499,7 +509,16 @@ namespace ShaderServant
 					new CodeMatch(OpCodes.Ldarg_2),
 					new CodeMatch(OpCodes.Call),
 					new CodeMatch(OpCodes.Stloc_0)
-				)
+				);
+
+			//Don't fail silently: without this patch NPR materials quietly stop working.
+			if (codeMatch.IsInvalid)
+			{
+				PluginLogger.LogError("Couldn't match LoadMaterial's ReadMaterial call! NPR materials won't be converted.");
+				return instructions;
+			}
+
+			codeMatch = codeMatch
 				.Insert(new CodeInstruction(OpCodes.Ldloca_S, 3),
 					new CodeInstruction(OpCodes.Ldarg_0),
 					new CodeInstruction(OpCodes.Call,
@@ -664,38 +683,87 @@ namespace ShaderServant
 
 		[HarmonyPatch(typeof(ImportCM), "ReadMaterial")]
 		[HarmonyTranspiler]
-		private static IEnumerable<CodeInstruction> SetAllTexturesToRepeat(IEnumerable<CodeInstruction> instructions)
+		private static IEnumerable<CodeInstruction> InjectTextureWrapModeResolver(IEnumerable<CodeInstruction> instructions)
 		{
+			var codeMatch = new CodeMatcher(instructions);
 
-			try
+			//ReadMaterial stores the material name from its first ReadString.
+			var readString = AccessTools.Method(typeof(BinaryReader), nameof(BinaryReader.ReadString));
+			var instructionList = codeMatch.Instructions();
+			var materialNameIndex = instructionList.FindIndex(i => i.Calls(readString)) + 1;
+			if (materialNameIndex <= 0 || instructionList[materialNameIndex].IsStloc() == false)
 			{
-				var result = new CodeMatcher(instructions)
-					.MatchForward(false,
-						new CodeMatch(OpCodes.Ldloc_S),
-						new CodeMatch(OpCodes.Ldc_I4_1),
-						new CodeMatch(OpCodes.Callvirt,
-							typeof(Texture).GetProperty(nameof(Texture.wrapMode))?.GetSetMethod())
-					)
-					.ThrowIfNotMatch("Could not match! Maybe WrapModeExtend was here?")
-					.Advance(1)
-					.SetOpcodeAndAdvance(OpCodes.Ldc_I4_0)
-					.InstructionEnumeration();
-
-				return result;
+				throw new InvalidOperationException("Couldn't resolve the material name local in ReadMaterial!");
 			}
-			catch (InvalidOperationException)
-			{
-				var myType = AppDomain.CurrentDomain.GetAssemblies()
-					.Select(r => r.GetTypes().FirstOrDefault(m => m.Name.Equals("WrapModeExtend")));
 
-				if (myType != null)
+			var materialNameLocal = GetLocalIndex(instructionList[materialNameIndex]);
+
+			codeMatch = codeMatch.MatchForward(false,
+				new CodeMatch(OpCodes.Ldloc_S),
+				new CodeMatch(OpCodes.Ldc_I4_1),
+				new CodeMatch(OpCodes.Callvirt,
+					typeof(Texture).GetProperty(nameof(Texture.wrapMode))?.GetSetMethod())
+			);
+
+			if (codeMatch.IsInvalid)
+			{
+				if (IsWrapModeExtendLoaded())
 				{
 					PluginLogger.LogInfo("Skipping WrapMode patch as it seems WrapModeExtend has taken care of it...");
 					return instructions;
 				}
 
-				throw;
+				throw new InvalidOperationException("Could not match the texture wrap mode setter in ReadMaterial!");
 			}
+
+			//Replace the hardcoded Clamp with a per-material wrap mode.
+			return codeMatch
+				.Advance(1)
+				.RemoveInstruction()
+				.Insert(
+					new CodeInstruction(OpCodes.Ldloc_S, materialNameLocal),
+					new CodeInstruction(OpCodes.Call, typeof(ShaderServant).GetMethod(nameof(SetTextureWrapMode))))
+				.InstructionEnumeration();
+		}
+
+		public static TextureWrapMode SetTextureWrapMode(string materialName)
+		{
+			//GP03 materials are authored for Clamp; everything else repeats.
+			return materialName.StartsWith("gp03_", StringComparison.OrdinalIgnoreCase) ? TextureWrapMode.Clamp : TextureWrapMode.Repeat;
+		}
+
+		private static bool IsWrapModeExtendLoaded()
+		{
+			foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+			{
+				Type[] types;
+				try
+				{
+					types = assembly.GetTypes();
+				}
+				catch (System.Reflection.ReflectionTypeLoadException e)
+				{
+					types = e.Types.Where(t => t != null).ToArray();
+				}
+
+				if (types.Any(t => t.Name.Equals("WrapModeExtend")))
+				{
+					return true;
+				}
+			}
+
+			return false;
+		}
+
+		public static Shader ResolveUnfoundShaderChange(Shader shader, string shaderName)
+		{
+			if (shader != null)
+			{
+				return shader;
+			}
+
+			var materialFile = Materials.FirstOrDefault(r => r.shader.name.Equals(shaderName, StringComparison.OrdinalIgnoreCase));
+			return materialFile != null ? materialFile.shader : null;
 		}
 
 		[HarmonyPatch(typeof(ImportCM), "ReadMaterial")]
@@ -803,6 +871,26 @@ namespace ShaderServant
 			}
 
 			return true;
+		}
+	}
+
+	internal static class ChangeShaderPatch
+	{
+		//When a shader requested by name isn't among the game's resources, fall back to ShaderServant's shaders.
+		[HarmonyPatch(typeof(TBodySkin), "ChangeShader", typeof(int), typeof(string))]
+		[HarmonyTranspiler]
+		private static IEnumerable<CodeInstruction> InjectChangeShaderCustomResolutionIfShaderNotFound(IEnumerable<CodeInstruction> instructions)
+		{
+			return new CodeMatcher(instructions)
+				.MatchForward(true,
+					new CodeMatch(OpCodes.Call),
+					new CodeMatch(OpCodes.Call, name: nameof(Resources.Load)),
+					new CodeMatch(OpCodes.Call, name: "ChangeShader"))
+				.ThrowIfNotMatch("Couldn't match ChangeShader's Resources.Load call!")
+				.Insert(
+					new CodeInstruction(OpCodes.Ldarg_2),
+					new CodeInstruction(OpCodes.Call, typeof(ShaderServant).GetMethod(nameof(ShaderServant.ResolveUnfoundShaderChange))))
+				.InstructionEnumeration();
 		}
 	}
 }
