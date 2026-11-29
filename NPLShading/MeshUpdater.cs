@@ -17,7 +17,6 @@ namespace ShaderServant
 			if (updater != null)
 			{
 				updater.NeedsToRecalculate = true;
-				updater.Awake();
 				return updater;
 			}
 
@@ -28,11 +27,6 @@ namespace ShaderServant
 			updater = renderer.gameObject.AddComponent<MeshUpdater>();
 			updater._renderer = renderer;
 			return updater;
-		}
-
-		public void Awake()
-		{
-			ShaderServant.Queue.Enqueue(this);
 		}
 
 		public void LateUpdate()

@@ -13,7 +13,7 @@ Global plugin support for all plugins that use standard game functions to read m
 Requires:
 - BepinEx
 - COM3D2.Serialization
-- Game Version: 2.34+, currently no support for 3.0/COM 2.5
+- Game Version: COM3D2 2.34+ (2.x). For COM3D2 2.5 / 3.x, use the build from the `master` branch.
 
 # Adding New Shaders
 Simply create an asset bundle that contains a default material and the shader it's using and ShaderServant will dynamically load and use it when a mate file asks for it. If you have a shader pack and would like it to be included with ShaderServant, feel free to raise an issue and include your file.
@@ -64,6 +64,20 @@ Your float value itself should be 0 or 1:
 **May cause issues if you leave the `_NPRMAT_` keyword**
 
 ## Using Cubemaps
-Cubemaps are special textures that need to be converted internally to cubemaps and then set to their appropriate property. Sadly, there is no way to detect when a property takes a cubemap, so you will need to manually tell SS that this texture should be loaded as a cubemap. To do so, simply change the texture type from `tex2d` to `cube` in the mate file.
+Cubemaps are special textures that need to be converted internally to cubemaps and then set to their appropriate property. There is no reliable way to detect when a property takes a cubemap, so SS needs to be told. There are two ways:
+- Change the texture type from `tex2d` to `cube` in the mate file.
+- Keep the texture as `tex2d` and use a property whose name contains `cubetex` (case-insensitive), like `_CubeTex`. This is how NPR materials do it, so they work as-is.
+
+Supported image layouts are picked by the image's width to height ratio:
+| Ratio | Layout | Face order |
+|---|---|---|
+| 6:1 | Horizontal strip | +X, -X, +Y, -Y, +Z, -Z (left to right) |
+| 1:6 | Vertical strip | +X, -X, +Y, -Y, +Z, -Z (top to bottom) |
+| 4:3 | Horizontal cross | +Y above +Z; middle row -X, +Z, +X, -Z; -Y below +Z |
+| 3:4 | Vertical cross | +Y above +Z; middle row -X, +Z, +X; then -Y, then -Z below +Z |
+| 2:1 | Panorama (equirectangular / lat-long) | Projected |
+| 1:1 | Sphere map (mirror ball) | Projected |
+
+Other ratios log a warning and the texture is skipped. Converted cubemaps are cached, so materials that share one load it only once.
 
 ![image](https://github.com/krypto5863/COM3D2.ShaderServant/assets/29824718/bf3529e3-28da-4527-8e64-04a261be151f)

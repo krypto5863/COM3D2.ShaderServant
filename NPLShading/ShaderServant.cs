@@ -48,8 +48,6 @@ namespace ShaderServant
 		internal static ConfigEntry<float> ReflectionRange;
 		internal static ConfigEntry<string> ReflectionTimeSlicingMode;
 
-		internal static Queue<MeshUpdater> Queue = new Queue<MeshUpdater>();
-
 		internal static Material[] Materials;
 
 		public static readonly string ShaderDirectory = Paths.GameRootPath + "\\ShaderServantPacks";
@@ -156,6 +154,8 @@ namespace ShaderServant
 			
 
 			SceneManager.sceneLoaded += NprShader.OnSceneLoaded;
+			//Cached cubemaps are only shared between loads; materials keep their own references, so this just lets unused ones be unloaded.
+			SceneManager.sceneLoaded += (scene, mode) => CubemapCache.Clear();
 
 			//Installs the patches in the Main class.
 			var harmony = Harmony.CreateAndPatchAll(typeof(ShaderServant));
@@ -251,7 +251,17 @@ namespace ShaderServant
 			reader.BaseStream.Position = 0;
 
 			var serializer = new CM3D2Serializer();
-			var mate = serializer.Deserialize<Mate>(reader.BaseStream);
+			Mate mate;
+			try
+			{
+				mate = serializer.Deserialize<Mate>(reader.BaseStream);
+			}
+			catch (Exception e)
+			{
+				PluginLogger.LogError($"Couldn't read NPR material {file}, loading it unconverted: {e.Message}");
+				reader.BaseStream.Position = oldPosition;
+				return;
+			}
 
 			mate.material.shaderName = shaderName;
 			mate.material.shaderFilename = shaderFile;
@@ -327,6 +337,14 @@ namespace ShaderServant
 
 		private static readonly Dictionary<string, Cubemap> CubemapCache = new Dictionary<string, Cubemap>(StringComparer.OrdinalIgnoreCase);
 
+		private static bool TextureFileExists(string fileName)
+		{
+			using (var file = GameUty.FileOpen(fileName, null))
+			{
+				return file != null && file.IsValid();
+			}
+		}
+
 		private static Cubemap GetOrCreateCubemap(string textureName)
 		{
 			//Unity's null check also catches cubemaps destroyed by an asset unload.
@@ -334,6 +352,13 @@ namespace ShaderServant
 			if (CubemapCache.TryGetValue(textureName, out cached) && cached != null)
 			{
 				return cached;
+			}
+
+			//A missing file makes the game assert (message box) before anything throws, so check first.
+			if (TextureFileExists(textureName + ".tex") == false)
+			{
+				PluginLogger.LogWarning($"Cube texture {textureName} could not be found.");
+				return null;
 			}
 
 			Texture2D sourceTexture;
@@ -355,15 +380,95 @@ namespace ShaderServant
 
 			sourceTexture.name = textureName;
 
-			var cubemap = CubemapConverter.ByTexture2D(sourceTexture);
+			try
+			{
+				return ConvertAndCacheCubemap(sourceTexture, textureName);
+			}
+			finally
+			{
+				//The source is a fresh copy from CreateTexture and is no longer needed once converted.
+				UnityEngine.Object.Destroy(sourceTexture);
+			}
+		}
+
+		private static Cubemap ConvertAndCacheCubemap(Texture2D sourceTexture, string cacheKey)
+		{
+			Cubemap cubemap;
+			try
+			{
+				cubemap = CubemapConverter.ByTexture2D(sourceTexture);
+			}
+			catch (Exception e)
+			{
+				//e.g. a texture that isn't CPU readable.
+				PluginLogger.LogWarning($"Failed to convert {cacheKey} to a cubemap: {e.Message}");
+				return null;
+			}
+
 			if (cubemap == null)
 			{
 				return null;
 			}
 
-			cubemap.name = textureName;
-			CubemapCache[textureName] = cubemap;
+			cubemap.name = cacheKey;
+			if (string.IsNullOrEmpty(cacheKey) == false)
+			{
+				CubemapCache[cacheKey] = cubemap;
+			}
+
 			return cubemap;
+		}
+
+		//Replaces Material.SetTexture for tex2d records. Like NPR, a 2D texture given to a "*cubetex*" property is
+		//meant to be a cubemap, so it's converted instead of being set as a 2D texture the shader can't sample.
+		public static void SetTextureOrCubemap(Material material, string propertyName, Texture texture)
+		{
+			var texture2D = texture as Texture2D;
+			if (texture2D != null && propertyName != null &&
+				propertyName.IndexOf("cubetex", StringComparison.OrdinalIgnoreCase) >= 0)
+			{
+				var cacheKey = texture2D.name;
+				Cubemap cubemap;
+				if (string.IsNullOrEmpty(cacheKey) || CubemapCache.TryGetValue(cacheKey, out cubemap) == false || cubemap == null)
+				{
+					//The game still owns the 2D texture (it goes into the part's delete list), so it isn't destroyed here.
+					cubemap = ConvertAndCacheCubemap(texture2D, cacheKey);
+				}
+
+				if (cubemap != null)
+				{
+					material.SetTexture(propertyName, cubemap);
+					return;
+				}
+			}
+
+			material.SetTexture(propertyName, texture);
+		}
+
+		//Routes the tex2d record's SetTexture through SetTextureOrCubemap, so "*cubetex*" properties get a cubemap.
+		[HarmonyPatch(typeof(ImportCM), "ReadMaterial")]
+		[HarmonyTranspiler]
+		private static IEnumerable<CodeInstruction> InjectCubeTexPropertyConversion(IEnumerable<CodeInstruction> instructions)
+		{
+			var createTexture = AccessTools.Method(typeof(ImportCM), "CreateTexture", new[] { typeof(string) });
+			var setTexture = AccessTools.Method(typeof(Material), "SetTexture", new[] { typeof(string), typeof(Texture) });
+
+			var codeMatch = new CodeMatcher(instructions)
+				.MatchForward(false, new CodeMatch(OpCodes.Call, createTexture))
+				.MatchForward(false, new CodeMatch(OpCodes.Callvirt, setTexture));
+
+			if (codeMatch.IsInvalid)
+			{
+				//Fail soft: another plugin may have replaced this call already. Only the cubetex conversion is lost.
+				PluginLogger.LogWarning("Couldn't match ReadMaterial's tex2d SetTexture call! 2D textures on cubetex properties won't be converted.");
+				return instructions;
+			}
+
+			//Same stack (material, name, texture), so the instance call can be swapped for the static one as-is.
+			codeMatch.SetInstruction(new CodeInstruction(OpCodes.Call,
+				AccessTools.Method(typeof(ShaderServant), nameof(SetTextureOrCubemap))).MoveLabelsFrom(codeMatch.Instruction));
+
+			return codeMatch.InstructionEnumeration();
 		}
 
 		public static bool DoFloatStuff(string propertyName, float value, ref TBodySkin bodySkin, ref Material material)
@@ -474,7 +579,9 @@ namespace ShaderServant
 				break;
 			}
 
-			PluginLogger.LogInfo($"Deep search complete! Attempts: {attemptFrames} | Success: {attemptFrames < 5} | Time: {watch.Elapsed}");
+#if DEBUG
+			PluginLogger.LogDebug($"Deep search complete! Attempts: {attemptFrames} | Success: {attemptFrames < 5} | Time: {watch.Elapsed}");
+#endif
 		}
 
 		private static IEnumerator UpdaterCallBack(TBodySkin objectToAdd, Material material)
@@ -586,6 +693,21 @@ namespace ShaderServant
 		[HarmonyTranspiler]
 		private static IEnumerable<CodeInstruction> ExtraTextureTypes(IEnumerable<CodeInstruction> instructions, ILGenerator generator)
 		{
+			//Not fatal: a mismatch only loses cube texture records, so it mustn't take every other patch down with it.
+			var original = instructions.ToList();
+			try
+			{
+				return ExtraTextureTypesCore(original, generator).ToList();
+			}
+			catch (Exception e)
+			{
+				PluginLogger.LogWarning($"Couldn't patch ReadMaterial for cube textures, the cube texture type won't work: {e.Message}");
+				return original;
+			}
+		}
+
+		private static IEnumerable<CodeInstruction> ExtraTextureTypesCore(IEnumerable<CodeInstruction> instructions, ILGenerator generator)
+		{
 			var codeMatch = new CodeMatcher(instructions);
 
 			//Find the block we want to inject
@@ -693,7 +815,8 @@ namespace ShaderServant
 			var materialNameIndex = instructionList.FindIndex(i => i.Calls(readString)) + 1;
 			if (materialNameIndex <= 0 || instructionList[materialNameIndex].IsStloc() == false)
 			{
-				throw new InvalidOperationException("Couldn't resolve the material name local in ReadMaterial!");
+				PluginLogger.LogWarning("Couldn't resolve the material name in ReadMaterial! gp03 wrap mode handling is off.");
+				return instructions;
 			}
 
 			var materialNameLocal = GetLocalIndex(instructionList[materialNameIndex]);
@@ -713,7 +836,9 @@ namespace ShaderServant
 					return instructions;
 				}
 
-				throw new InvalidOperationException("Could not match the texture wrap mode setter in ReadMaterial!");
+				//Not fatal: gp03 clamping is all that's lost.
+				PluginLogger.LogWarning("Couldn't match the texture wrap mode setter in ReadMaterial! gp03 wrap mode handling is off.");
+				return instructions;
 			}
 
 			//Replace the hardcoded Clamp with a per-material wrap mode.
@@ -729,7 +854,7 @@ namespace ShaderServant
 		public static TextureWrapMode SetTextureWrapMode(string materialName)
 		{
 			//GP03 materials are authored for Clamp; everything else repeats.
-			return materialName.StartsWith("gp03_", StringComparison.OrdinalIgnoreCase) ? TextureWrapMode.Clamp : TextureWrapMode.Repeat;
+			return materialName != null && materialName.StartsWith("gp03_", StringComparison.OrdinalIgnoreCase) ? TextureWrapMode.Clamp : TextureWrapMode.Repeat;
 		}
 
 		private static bool IsWrapModeExtendLoaded()
@@ -821,7 +946,12 @@ namespace ShaderServant
 			if (__1 == null)
 			{
 				//PluginLogger.LogWarning("TBodySkin was passed as null! Resorting to a deep search...");
-				Instance.StartCoroutine(SkmDeepSearch(__result));
+				//The deep search is costly, so only do it for our own shaders.
+				var material = __result;
+				if (material != null && Materials.Any(m => m.shader == material.shader))
+				{
+					Instance.StartCoroutine(SkmDeepSearch(material));
+				}
 
 				return;
 			}
@@ -861,9 +991,9 @@ namespace ShaderServant
 					continue;
 				}
 
-				var previousShader = component.sharedMaterials[__0].shader;
+				var previousMaterial = component.sharedMaterials[__0];
 
-				if (Materials.Any(r => r.shader == previousShader))
+				if (previousMaterial != null && previousMaterial.shader != null && Materials.Any(r => r.shader == previousMaterial.shader))
 				{
 					//PluginLogger.LogInfo("Denied a shader change, our shaders may not be changed.");
 					return false;
@@ -881,16 +1011,32 @@ namespace ShaderServant
 		[HarmonyTranspiler]
 		private static IEnumerable<CodeInstruction> InjectChangeShaderCustomResolutionIfShaderNotFound(IEnumerable<CodeInstruction> instructions)
 		{
-			return new CodeMatcher(instructions)
+			var changeShaderByShader = AccessTools.Method(typeof(TBodySkin), "ChangeShader", new[] { typeof(int), typeof(Shader) });
+
+			//Matches on the called methods themselves; CodeMatch's name argument only labels a match.
+			var codeMatch = new CodeMatcher(instructions)
 				.MatchForward(true,
-					new CodeMatch(OpCodes.Call),
-					new CodeMatch(OpCodes.Call, name: nameof(Resources.Load)),
-					new CodeMatch(OpCodes.Call, name: "ChangeShader"))
-				.ThrowIfNotMatch("Couldn't match ChangeShader's Resources.Load call!")
+					new CodeMatch(i => (i.opcode == OpCodes.Call || i.opcode == OpCodes.Callvirt) && IsResourcesLoad(i.operand)),
+					new CodeMatch(i => (i.opcode == OpCodes.Call || i.opcode == OpCodes.Callvirt) && Equals(i.operand, changeShaderByShader)));
+
+			//Return the original rather than throwing: a throwing transpiler stays registered and breaks later patches of this method.
+			if (codeMatch.IsInvalid)
+			{
+				ShaderServant.PluginLogger.LogWarning("Couldn't match ChangeShader's Resources.Load call! Shaders requested by name won't be resolved.");
+				return instructions;
+			}
+
+			return codeMatch
 				.Insert(
 					new CodeInstruction(OpCodes.Ldarg_2),
 					new CodeInstruction(OpCodes.Call, typeof(ShaderServant).GetMethod(nameof(ShaderServant.ResolveUnfoundShaderChange))))
 				.InstructionEnumeration();
+		}
+
+		private static bool IsResourcesLoad(object operand)
+		{
+			var method = operand as System.Reflection.MethodInfo;
+			return method != null && method.DeclaringType == typeof(Resources) && method.Name == "Load";
 		}
 	}
 }
